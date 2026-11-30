@@ -264,6 +264,8 @@ async def gs_to_components(
             )
         elif _c.type == "excute_ban_user":
             await execute_ban_user(platform, _c.data)
+        elif _c.type == "excute_emoji_like":
+            await _call_emoji_like(platform, _c.data)
         else:
             logger.warning(f"[GsCore] 不支持的下发消息段类型, 已忽略: {_c.type}")
     return message
@@ -693,3 +695,45 @@ async def execute_ban_user(platform: Platform | None, data: Any) -> None:
         )
     except Exception as e:
         logger.warning(f"[GsCore] 禁言失败(aiocqhttp): {e}")
+
+
+async def _call_emoji_like(platform: Platform | None, data: Any) -> None:
+    """调用 OneBot/NapCat set_msg_emoji_like 给指定消息贴/取消表情回应。"""
+    if not isinstance(data, dict):
+        return
+    message_id = data.get("message_id")
+    emoji_id = data.get("emoji_id")
+    if message_id is None or emoji_id is None:
+        return
+    mid_str = str(message_id).strip()
+    eid_str = str(emoji_id).strip()
+    if not mid_str or not eid_str:
+        return
+    if platform is None or platform.meta().name != "aiocqhttp":
+        name = platform.meta().name if platform else None
+        logger.debug(f"[GsCore] 平台 {name} 暂不支持表情回应")
+        return
+    is_set = bool(data.get("set", True))
+    params: dict[str, Any] = {
+        "message_id": int(mid_str) if mid_str.isdigit() else mid_str,
+        "emoji_id": eid_str,
+        "set": is_set,
+    }
+    if data.get("emoji_type") is not None:
+        params["emoji_type"] = str(data["emoji_type"])
+    try:
+        bot = cast("AiocqhttpAdapter", platform).get_client()
+        await bot.call_action("set_msg_emoji_like", **params)
+    except Exception as e:
+        logger.warning(f"[GsCore] 贴表情失败(aiocqhttp): {e}")
+
+
+async def execute_emoji_like(context: Context, msg: MessageSend) -> None:
+    """处理 core 下发的 excute_emoji_like 控制包。"""
+    platform = context.get_platform_inst(msg.bot_self_id)
+    if platform is None:
+        logger.warning(f"[GsCore] 贴表情失败: 未找到平台实例 {msg.bot_self_id}")
+        return
+    for seg in msg.content or ():
+        if seg.type == "excute_emoji_like":
+            await _call_emoji_like(platform, seg.data)

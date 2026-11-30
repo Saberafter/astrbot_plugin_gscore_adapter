@@ -28,6 +28,7 @@ from .models import MessageReceive, MessageSend
 from .send_utils import (
     aiocqhttp_send,
     del_msg,
+    execute_emoji_like,
     extra_group_id_from_content,
     gs_to_components,
     qqofficial_send,
@@ -194,6 +195,15 @@ class GsClient:
             and msg.content[0].type == "excute_delete_message"
         ):
             await del_msg(self.context, msg)
+            return
+
+        # 表情回应控制包(excute_emoji_like): 短路到平台贴表情 API, 不当普通消息发送
+        if (
+            msg.content
+            and any(seg.type == "excute_emoji_like" for seg in msg.content)
+            and all(seg.type in {"excute_emoji_like", "group"} for seg in msg.content)
+        ):
+            await execute_emoji_like(self.context, msg)
             return
 
         # 平台真实出站消息 id; 仅 aiocqhttp 直发路径会回传
