@@ -163,6 +163,34 @@ def _video_component(data: str, bot_id: str, temp_dir: Path) -> Video | None:
     return Video.fromFileSystem(str(path))
 
 
+def _file_component(
+    file_name: str,
+    data: str,
+    bot_id: str,
+    temp_dir: Path,
+) -> File | None:
+    """将早柚下发的文件段（link://、file:// 或 base64）转换为 AstrBot File 组件。"""
+    safe_name = Path(file_name).name or f"{uuid.uuid4().hex}.bin"
+    if data.startswith("link://"):
+        return File(name=safe_name, url=data[7:])
+    if is_file_uri(data):
+        local = _existing_local_file(data)
+        if local is not None:
+            file_val = (
+                Path(local).resolve().as_uri()
+                if bot_id in _FILE_PASSTHROUGH_BOTS
+                else local
+            )
+            return File(name=safe_name, file=file_val)
+        if bot_id in _FILE_PASSTHROUGH_BOTS:
+            return File(name=safe_name, file=data)
+        logger.warning(f"[GsCore] 平台 {bot_id} 不支持 file:// 文件, 已忽略")
+        return None
+    path = temp_dir / safe_name
+    store_file(path, data)
+    return File(name=safe_name, file=str(path))
+
+
 async def gs_to_components(
     gsmsgs: list[GsMessage],
     bot_id: str,
@@ -222,9 +250,9 @@ async def gs_to_components(
                     )
         elif _c.type == "file":
             file_name, file_content = _c.data.split("|", 1)
-            path = temp_dir / file_name
-            store_file(path, file_content)
-            message.append(File(file_name, str(path)))
+            file_seg = _file_component(file_name, file_content, bot_id, temp_dir)
+            if file_seg is not None:
+                message.append(file_seg)
         elif _c.type == "at":
             message.append(At(qq=_c.data))
         elif _c.type in {"reply", "reply_id"}:
@@ -254,6 +282,13 @@ async def _from_segment_to_onebot(segment: BaseMessageComponent) -> dict[str, An
         file_val = segment.file
         if isinstance(file_val, str) and is_file_uri(file_val):
             return {"type": "video", "data": {"file": file_val}}
+    if isinstance(segment, File):
+        file_val = segment.file_
+        if isinstance(file_val, str) and is_file_uri(file_val):
+            return {
+                "type": "file",
+                "data": {"name": segment.name or "", "file": file_val},
+            }
     return await AiocqhttpMessageEvent._from_segment_to_dict(  # pyright: ignore[reportPrivateUsage]
         segment
     )
@@ -381,9 +416,7 @@ async def aiocqhttp_send(
             elif isinstance(seg, File):
                 if sent_any:
                     await asyncio.sleep(0.5)
-                d = await AiocqhttpMessageEvent._from_segment_to_dict(  # pyright: ignore[reportPrivateUsage]
-                    seg
-                )
+                d = await _from_segment_to_onebot(seg)
                 await _dispatch([d])
                 sent_any = True
             else:
