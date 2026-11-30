@@ -716,8 +716,14 @@ class GsCoreAdapter(Star):
             user_id=user_id,
             sender={"nickname": event.get_sender_name(), "avatar": avatar},
             content=content,
-            # 非 onebot 平台下发时以 msg_id 回读会话 id(core 会原样带回)
-            msg_id=event.get_session_id(),
+            # onebot/aiocqhttp 下发路由使用 target_id，msg_id 上报真实消息 ID 以支持引用回复；
+            # 其余平台下发时以 msg_id 回读会话 id(core 会原样带回)
+            msg_id=(
+                str(getattr(getattr(event, "message_obj", None), "message_id", "") or "").strip()
+                or event.get_session_id()
+                if bot_id in {"onebot", "aiocqhttp"}
+                else event.get_session_id()
+            ),
             user_pm=pm,
         )
         logger.info(f"【发送】[gsuid-core]: {msg.bot_id}")

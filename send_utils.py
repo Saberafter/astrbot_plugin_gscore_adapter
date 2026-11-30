@@ -317,14 +317,39 @@ async def aiocqhttp_send(
         if isinstance(ret, dict) and ret.get("message_id") is not None:
             ids.append(str(ret["message_id"]))
 
-    # 转发消息、文件消息不能和普通消息混在一起发送
-    send_one_by_one = any(isinstance(seg, (Node, Nodes, File)) for seg in chain.chain)
-    if not send_one_by_one:
+    # 转发消息、文件、视频、语音在 QQ/OneBot 协议下必须独立气泡发送，不能与文字/引用混发；
+    # 其余普通段（Reply/At/Plain/Image）合并到同一气泡发出，避免 Reply 与正文分离。
+    standalone_types = (Node, Nodes, File, Video, Record)
+    has_standalone = any(isinstance(seg, standalone_types) for seg in chain.chain)
+    if not has_standalone:
         messages = await _parse_onebot_json(chain)
         if messages:
             await _dispatch(messages)
     else:
+        pending: list[BaseMessageComponent] = []
+        sent_any = False
+
+        async def _flush_pending() -> None:
+            nonlocal sent_any
+            if not pending:
+                return
+            # 丢弃孤立无正文的纯 Reply 段（例如卡片关闭且只有单个视频时，引用不单独发空消息）
+            if all(isinstance(item, Reply) for item in pending):
+                pending.clear()
+                return
+            messages = await _parse_onebot_json(MessageChain(list(pending)))
+            pending.clear()
+            if messages:
+                if sent_any:
+                    await asyncio.sleep(0.5)
+                await _dispatch(messages)
+                sent_any = True
+
         for seg in chain.chain:
+            if not isinstance(seg, standalone_types):
+                pending.append(seg)
+                continue
+            await _flush_pending()
             if isinstance(seg, (Node, Nodes)):
                 if isinstance(seg, Node):
                     seg = Nodes([seg])
@@ -335,9 +360,13 @@ async def aiocqhttp_send(
                         inner.chain.extend(node.content or [])
                         messages = await _parse_onebot_json(inner)
                         if messages:
+                            if sent_any:
+                                await asyncio.sleep(0.5)
                             await _dispatch(messages)
-                            await asyncio.sleep(0.5)
+                            sent_any = True
                     continue
+                if sent_any:
+                    await asyncio.sleep(0.5)
                 payload = await seg.to_dict()
                 if is_group:
                     payload["group_id"] = session_id
@@ -348,16 +377,24 @@ async def aiocqhttp_send(
                 # 合并转发本身是一个气泡, 协议返回 message_id
                 if isinstance(ret, dict) and ret.get("message_id") is not None:
                     ids.append(str(ret["message_id"]))
+                sent_any = True
             elif isinstance(seg, File):
+                if sent_any:
+                    await asyncio.sleep(0.5)
                 d = await AiocqhttpMessageEvent._from_segment_to_dict(  # pyright: ignore[reportPrivateUsage]
                     seg
                 )
                 await _dispatch([d])
+                sent_any = True
             else:
+                # Video / Record 独立气泡发送
+                if sent_any:
+                    await asyncio.sleep(0.5)
                 messages = await _parse_onebot_json(MessageChain([seg]))
                 if messages:
                     await _dispatch(messages)
-                    await asyncio.sleep(0.5)
+                    sent_any = True
+        await _flush_pending()
 
     if not ids:
         return None
