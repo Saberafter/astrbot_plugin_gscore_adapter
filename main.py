@@ -41,6 +41,7 @@ from .client import GsClient
 from .meta_event import build_meta_receive
 from .models import Message as GsMessage
 from .models import MessageReceive
+from .steam_tool import lookup_steam_game
 
 PLUGIN_NAME = "astrbot_plugin_gscore_adapter"
 _NODE_MARK = "[合并转发]"
@@ -683,10 +684,15 @@ class GsCoreAdapter(Star):
         bot_id: str,
         platform_id: str,
         pm: int,
+        override_content: list[GsMessage] | None = None,
     ) -> None:
-        """把普通消息打包上报 core."""
+        """把普通消息（或工具合成消息）打包上报 core."""
         pn = event.get_platform_name()
-        content = await self._build_content(event)
+        content = (
+            override_content
+            if override_content is not None
+            else await self._build_content(event)
+        )
         if not content:
             return
 
@@ -744,6 +750,52 @@ class GsCoreAdapter(Star):
             yield event.plain_result("链接成功！")
         else:
             yield event.plain_result("正在尝试连接core, 请稍后通过日志确认连接状态...")
+
+    if hasattr(filter, "llm_tool"):
+
+        @filter.llm_tool(name="steam_lookup")
+        async def steam_lookup(self, event: AstrMessageEvent, query: str) -> str:
+            """查询Steam游戏价格、多区比价与好评率，并向当前会话发送详情卡片。
+
+            Args:
+                query(string): 游戏官方中文或英文名，或Steam AppID（口语简称请先转为官方名，如老头环->Elden Ring）。
+            """
+            term = (query or "").strip()
+            if not term:
+                return "请提供要查询的 Steam 游戏名或 AppID。"
+
+            appid, summary = await lookup_steam_game(term)
+            if not appid:
+                return summary
+
+            card_dispatched = False
+            try:
+                await self.client.start()
+                if self.client.is_connected:
+                    pn = event.get_platform_name()
+                    bot_id = "onebot" if pn == "aiocqhttp" else pn
+                    platform_id = event.get_platform_id() or event.get_self_id()
+                    pm = 1 if event.is_admin() else 6
+                    synthetic = [
+                        GsMessage(
+                            type="text",
+                            data=f"https://store.steampowered.com/app/{appid}/",
+                        )
+                    ]
+                    await self._report_message(
+                        event,
+                        bot_id,
+                        platform_id,
+                        pm,
+                        override_content=synthetic,
+                    )
+                    card_dispatched = True
+            except Exception as exc:
+                logger.warning(f"[GsCore] steam_lookup 推送卡片失败: {exc}")
+
+            if card_dispatched:
+                return f"已发送Steam详情卡片（无需复述全部字段）：{summary}"
+            return f"卡片服务暂离线，仅提供文字数据：{summary}"
 
 
 async def file_to_base64(file_path: Path) -> str:
